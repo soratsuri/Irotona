@@ -109,6 +109,14 @@
 
       <section class="panel">
         <h2>Keyboard shortcut</h2>
+        <div class="row">
+          <label for="csp-palette-shortcuts">Color shortcut scope</label>
+          <select id="csp-palette-shortcuts" aria-describedby="csp-palette-shortcut-help">
+            <option value="false">Focused palette</option>
+            <option value="true">Focused palette or Clip Studio Paint</option>
+          </select>
+        </div>
+        <p class="message" id="csp-palette-shortcut-help"></p>
         <label class="check-row">
           <input type="checkbox" id="shortcut-enabled" />
           <span>

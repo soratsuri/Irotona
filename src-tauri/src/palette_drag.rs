@@ -18,6 +18,42 @@ static FOCUS: Mutex<DragFocus> = Mutex::new(DragFocus {
     grace_until: None,
 });
 
+#[cfg(target_os = "windows")]
+static SHOWN_WITHOUT_ACTIVATION: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn show_without_activation(window: &tauri::WebviewWindow) -> tauri::Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::sync::atomic::Ordering;
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_SHOWNOACTIVATE};
+        let hwnd = window.hwnd()?;
+        SHOWN_WITHOUT_ACTIVATION.store(true, Ordering::Release);
+        let _ = unsafe { ShowWindow(HWND(hwnd.0), SW_SHOWNOACTIVATE) };
+        Ok(())
+    }
+    #[cfg(not(target_os = "windows"))]
+    window.show()
+}
+
+pub fn hide(window: &tauri::WebviewWindow) -> tauri::Result<()> {
+    window.hide()?;
+    #[cfg(target_os = "windows")]
+    {
+        use std::sync::atomic::Ordering;
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{ShowWindowAsync, SW_HIDE};
+        // Tao keeps its own visibility flag. A native no-activate show may
+        // leave that flag false, in which case Tao's hide is a no-op.
+        if SHOWN_WITHOUT_ACTIVATION.swap(false, Ordering::AcqRel) {
+            let hwnd = window.hwnd()?;
+            let _ = unsafe { ShowWindowAsync(HWND(hwnd.0), SW_HIDE) };
+        }
+    }
+    Ok(())
+}
+
 pub fn protects_focus() -> bool {
     FOCUS.lock().unwrap().protects(Instant::now())
 }

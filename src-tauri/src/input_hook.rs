@@ -146,6 +146,20 @@ fn eyedropper_action(configured: bool, alt: bool, pinned: bool) -> Option<Eyedro
 }
 
 #[cfg(target_os = "windows")]
+static EYEDROPPER_SETTLE: std::sync::Mutex<Option<std::time::Instant>> =
+    std::sync::Mutex::new(None);
+
+pub fn eyedropper_settle_remaining() -> std::time::Duration {
+    #[cfg(target_os = "windows")]
+    if let Some(until) = *EYEDROPPER_SETTLE.lock().unwrap() {
+        return until.saturating_duration_since(std::time::Instant::now());
+    }
+    std::time::Duration::ZERO
+}
+
+pub const EYEDROPPER_SETTLE_TIME: std::time::Duration = std::time::Duration::from_millis(180);
+
+#[cfg(target_os = "windows")]
 pub fn install_eyedropper_click<G, F>(get_shortcut: G, on_click: F)
 where
     G: Fn() -> (String, bool) + Send + Sync + 'static,
@@ -163,7 +177,7 @@ where
     static CALLBACK: OnceLock<Box<dyn Fn(i32, i32, EyedropperAction) + Send + Sync>> =
         OnceLock::new();
     thread_local! {
-        static DOWN: Cell<Option<(HWND, EyedropperAction)>> = const { Cell::new(None) };
+        static DOWN: Cell<Option<(HWND, Option<EyedropperAction>)>> = const { Cell::new(None) };
     }
     let _ = GET_SHORTCUT.set(Box::new(get_shortcut));
     let _ = CALLBACK.set(Box::new(on_click));
@@ -181,19 +195,18 @@ where
                         .flatten()
                         .is_some_and(|spec| key_down(spec.vk_code as i32) && modifiers_match(&spec))
                 };
+                let alt = matches("Alt");
                 let action = GET_SHORTCUT.get().and_then(|get| {
                     let (shortcut, pinned) = get();
-                    eyedropper_action(matches(shortcut.as_str()), pinned && matches("Alt"), pinned)
+                    eyedropper_action(matches(shortcut.as_str()), alt, pinned)
                 });
                 DOWN.set(
-                    action
-                        .filter(|_| {
-                            is_csp_window(foreground)
-                                && window_at(pt) == foreground
-                                && is_csp_process_window(foreground)
-                                && !is_text_focused()
-                        })
-                        .map(|action| (foreground, action)),
+                    ((action.is_some() || alt)
+                        && is_csp_window(foreground)
+                        && window_at(pt) == foreground
+                        && is_csp_process_window(foreground)
+                        && !is_text_focused())
+                    .then_some((foreground, action)),
                 );
             } else {
                 if let Some((window, action)) = DOWN.take() {
@@ -202,7 +215,9 @@ where
                         unsafe { GetForegroundWindow() },
                         window_at(pt),
                     ) {
-                        if let Some(cb) = CALLBACK.get() {
+                        *EYEDROPPER_SETTLE.lock().unwrap() =
+                            Some(std::time::Instant::now() + EYEDROPPER_SETTLE_TIME);
+                        if let (Some(cb), Some(action)) = (CALLBACK.get(), action) {
                             cb(pt.x, pt.y, action);
                         }
                     }
@@ -235,12 +250,55 @@ fn completes_eyedropper_click(
     !start.is_invalid() && start == foreground && start == target
 }
 
+pub const CSP_PALETTE_ACTIONS: [&str; 7] = [
+    "hue_next",
+    "hue_prev",
+    "light_up",
+    "light_down",
+    "chroma_up",
+    "chroma_down",
+    "cycle_mode",
+];
+
+#[cfg(any(target_os = "windows", test))]
+impl ShortcutSpec {
+    fn eligible_in_csp(&self) -> bool {
+        !self.alt
+            && !self.super_key
+            && ((0x7c..=0x87).contains(&self.vk_code) && !self.ctrl && !self.shift
+                || (0x70..=0x87).contains(&self.vk_code) && self.ctrl && self.shift)
+    }
+}
+
 #[cfg(target_os = "windows")]
-pub fn install_shortcut<G, A, F>(get_shortcut: G, allow_shortcut: A, on_shortcut: F)
-where
+pub fn csp_palette_action(settings: &crate::settings::Settings, vk: u16) -> Option<usize> {
+    if !settings.csp_palette_shortcuts {
+        return None;
+    }
+    CSP_PALETTE_ACTIONS.iter().position(|action| {
+        settings
+            .palette_shortcuts
+            .get(*action)
+            .and_then(|key| parse_shortcut(key, false).ok().flatten())
+            .is_some_and(|spec| {
+                spec.vk_code == vk && spec.eligible_in_csp() && modifiers_match(&spec)
+            })
+    })
+}
+
+#[cfg(target_os = "windows")]
+pub fn install_shortcut<G, A, F, P, D>(
+    get_shortcut: G,
+    allow_shortcut: A,
+    on_shortcut: F,
+    palette_action: P,
+    dispatch_palette: D,
+) where
     G: Fn() -> String + Send + Sync + 'static,
     A: Fn() -> bool + Send + Sync + 'static,
     F: Fn() + Send + Sync + 'static,
+    P: Fn(u16) -> Option<(usize, isize)> + Send + Sync + 'static,
+    D: Fn(usize, isize) + Send + Sync + 'static,
 {
     use std::sync::Mutex;
     use std::sync::OnceLock;
@@ -254,6 +312,13 @@ where
     static ALLOW: OnceLock<Box<dyn Fn() -> bool + Send + Sync>> = OnceLock::new();
     static CALLBACK: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
     static PRESS: Mutex<SummonPress> = Mutex::new(SummonPress(None));
+    static PALETTE_ACTION: OnceLock<Box<dyn Fn(u16) -> Option<(usize, isize)> + Send + Sync>> =
+        OnceLock::new();
+    static DISPATCH_PALETTE: OnceLock<Box<dyn Fn(usize, isize) + Send + Sync>> = OnceLock::new();
+    static PALETTE_PRESSES: Mutex<[PalettePress; 24]> = Mutex::new([PalettePress::Up; 24]);
+
+    let _ = PALETTE_ACTION.set(Box::new(palette_action));
+    let _ = DISPATCH_PALETTE.set(Box::new(dispatch_palette));
 
     let _ = GET_SHORTCUT.set(Box::new(get_shortcut));
     let _ = ALLOW.set(Box::new(allow_shortcut));
@@ -274,7 +339,14 @@ where
             }
             let pressed = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
             let mut press = PRESS.lock().unwrap();
+            let function_key = (0x70..=0x87).contains(&vk);
+            let palette_key_down = function_key
+                && !matches!(
+                    PALETTE_PRESSES.lock().unwrap()[(vk - 0x70) as usize],
+                    PalettePress::Up
+                );
             let matches = press.0.is_none()
+                && !palette_key_down
                 && pressed
                 && current_spec().is_some_and(|spec| vk == spec.vk_code && modifiers_match(&spec))
                 && ALLOW.get().is_some_and(|allow| allow());
@@ -294,10 +366,30 @@ where
                     return LRESULT(1);
                 }
             }
+            drop(press);
+            if function_key {
+                let action = pressed
+                    .then(|| PALETTE_ACTION.get()?.as_ref()(vk))
+                    .flatten();
+                let (consume, dispatch) =
+                    PALETTE_PRESSES.lock().unwrap()[(vk - 0x70) as usize].handle(pressed, action);
+                if let Some((action, target)) = dispatch {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::PostThreadMessageW(
+                        windows::Win32::System::Threading::GetCurrentThreadId(),
+                        PALETTE_MESSAGE,
+                        WPARAM(action),
+                        LPARAM(target),
+                    );
+                }
+                if consume {
+                    return LRESULT(1);
+                }
+            }
         }
         unsafe { CallNextHookEx(None, code, wparam, lparam) }
     }
 
+    const PALETTE_MESSAGE: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 2;
     const SUMMON_MESSAGE: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 1;
     std::thread::spawn(move || unsafe {
         let h = SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook_proc), None, 0);
@@ -311,9 +403,54 @@ where
                 if let Some(callback) = CALLBACK.get() {
                     callback();
                 }
+            } else if msg.message == PALETTE_MESSAGE {
+                if let Some(callback) = DISPATCH_PALETTE.get() {
+                    callback(msg.wParam.0, msg.lParam.0);
+                }
             }
         }
     });
+}
+
+#[cfg(any(target_os = "windows", test))]
+#[derive(Clone, Copy)]
+enum PalettePress {
+    Up,
+    Passed,
+    Consumed(Option<(usize, isize)>),
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl PalettePress {
+    fn handle(
+        &mut self,
+        down: bool,
+        action: Option<(usize, isize)>,
+    ) -> (bool, Option<(usize, isize)>) {
+        if !down {
+            let consumed = matches!(*self, Self::Consumed(_));
+            *self = Self::Up;
+            return (consumed, None);
+        }
+        match *self {
+            Self::Up => {
+                *self = action.map_or(Self::Passed, |action| Self::Consumed(Some(action)));
+                (action.is_some(), action)
+            }
+            Self::Passed => (false, None),
+            Self::Consumed(start) => {
+                // Finish swallowing the key pair without dispatching across a focus
+                // change or changed modifiers. Only color adjustments auto-repeat.
+                if start != action {
+                    *self = Self::Consumed(None);
+                }
+                let dispatch = action.filter(|&(index, _)| {
+                    start == action && CSP_PALETTE_ACTIONS[index] != "cycle_mode"
+                });
+                (true, dispatch)
+            }
+        }
+    }
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -391,18 +528,25 @@ where
 }
 
 #[cfg(not(target_os = "windows"))]
-pub fn install_shortcut<G, A, F>(_get_shortcut: G, _allow_shortcut: A, _on_shortcut: F)
-where
+pub fn install_shortcut<G, A, F, P, D>(
+    _get_shortcut: G,
+    _allow_shortcut: A,
+    _on_shortcut: F,
+    _palette_action: P,
+    _dispatch_palette: D,
+) where
     G: Fn() -> String + Send + Sync + 'static,
     A: Fn() -> bool + Send + Sync + 'static,
     F: Fn() + Send + Sync + 'static,
+    P: Fn(u16) -> Option<(usize, isize)> + Send + Sync + 'static,
+    D: Fn(usize, isize) + Send + Sync + 'static,
 {
     eprintln!("[HOOK] shortcut hook not implemented on this platform yet.");
 }
 
 #[cfg(target_os = "windows")]
 pub fn is_text_focused() -> bool {
-    use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetGUIThreadInfo, GUITHREADINFO};
+    use windows::Win32::UI::WindowsAndMessaging::{GetGUIThreadInfo, GUITHREADINFO};
     let mut info = GUITHREADINFO {
         cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
         ..Default::default()
@@ -410,6 +554,13 @@ pub fn is_text_focused() -> bool {
     if unsafe { GetGUIThreadInfo(0, &mut info) }.is_err() {
         return false;
     }
+    gui_has_text_focus(&info)
+}
+
+#[cfg(target_os = "windows")]
+fn gui_has_text_focus(info: &windows::Win32::UI::WindowsAndMessaging::GUITHREADINFO) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::GetClassNameW;
+
     if !info.hwndCaret.is_invalid() {
         return true;
     }
@@ -417,6 +568,47 @@ pub fn is_text_focused() -> bool {
     let len = unsafe { GetClassNameW(info.hwndFocus, &mut name) } as usize;
     let class = String::from_utf16_lossy(&name[..len]).to_ascii_lowercase();
     class == "edit" || class.starts_with("richedit")
+}
+
+#[cfg(target_os = "windows")]
+pub fn csp_palette_target(palette: isize) -> Option<isize> {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetAncestor, GetForegroundWindow, GetGUIThreadInfo, GetWindow, IsIconic, IsWindowVisible,
+        GA_ROOT, GUITHREADINFO, GUI_INMENUMODE, GUI_INMOVESIZE, GUI_POPUPMENUMODE,
+        GUI_SYSTEMMENUMODE, GW_OWNER,
+    };
+
+    let palette = HWND(palette as _);
+    let foreground = unsafe { GetForegroundWindow() };
+    if palette.is_invalid()
+        || !unsafe { IsWindowVisible(palette) }.as_bool()
+        || unsafe { IsIconic(palette) }.as_bool()
+        || !is_csp_window(foreground)
+        || unsafe { GetWindow(foreground, GW_OWNER) }.is_ok()
+    {
+        return None;
+    }
+    let mut info = GUITHREADINFO {
+        cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    let blocked = GUI_INMENUMODE | GUI_INMOVESIZE | GUI_POPUPMENUMODE | GUI_SYSTEMMENUMODE;
+    if unsafe { GetGUIThreadInfo(0, &mut info) }.is_err()
+        || info.hwndActive != foreground
+        || unsafe { GetAncestor(info.hwndFocus, GA_ROOT) } != foreground
+        || info.flags.0 & blocked.0 != 0
+        || gui_has_text_focus(&info)
+        || !is_csp_process_window(foreground)
+    {
+        return None;
+    }
+    Some(foreground.0 as isize)
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn csp_palette_target(_: isize) -> Option<isize> {
+    None
 }
 
 #[cfg(target_os = "windows")]
@@ -510,6 +702,41 @@ mod tests {
         assert!(validate_shortcut("Ctrl+P").is_err());
         assert!(validate_shortcut("").is_ok());
         assert!(parse_shortcut("Alt+P", true).unwrap().is_some());
+    }
+
+    #[test]
+    fn csp_bindings_exclude_typing_and_keep_press_pairs() {
+        for (binding, eligible) in [
+            ("M", false),
+            ("Shift+ArrowUp", false),
+            ("F12", false),
+            ("F13", true),
+            ("Ctrl+Shift+F5", true),
+            ("Ctrl+Alt+F13", false),
+        ] {
+            assert_eq!(
+                parse_shortcut(binding, false)
+                    .unwrap()
+                    .unwrap()
+                    .eligible_in_csp(),
+                eligible
+            );
+        }
+        let mut press = PalettePress::Up;
+        let color = Some((0, 1));
+        let cycle = Some((6, 1));
+        assert_eq!(press.handle(true, None), (false, None));
+        assert_eq!(press.handle(true, color), (false, None));
+        assert_eq!(press.handle(false, None), (false, None));
+        assert_eq!(press.handle(true, color), (true, color));
+        assert_eq!(press.handle(true, color), (true, color));
+        assert_eq!(press.handle(true, Some((0, 2))), (true, None));
+        assert_eq!(press.handle(true, color), (true, None));
+        assert_eq!(press.handle(false, None), (true, None));
+        assert_eq!(press.handle(true, cycle), (true, cycle));
+        assert_eq!(press.handle(true, cycle), (true, None));
+        assert_eq!(press.handle(false, None), (true, None));
+        assert_eq!(press.handle(true, cycle), (true, cycle));
     }
 
     #[test]

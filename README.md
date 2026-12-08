@@ -43,7 +43,7 @@ Drag the header to move the palette. Click the pin to keep the palette visible w
 | Restore sampled color in Color Plane | Unassigned |
 | Close the palette | Esc |
 
-Change assignments and choose which modes to cycle in **Keyboard Shortcut** in Status & Settings. The color and mode shortcuts work while the palette has focus. The summon shortcut is initially restricted to CSP or the palette itself. The unpinned palette closes when it loses focus.
+Change assignments and choose which modes to cycle in **Keyboard Shortcut** in Status & Settings. The default scope is **Focused palette**. To adjust hue, lightness, and chroma or switch modes while drawing, select **Focused palette or Clip Studio Paint** and assign F13–F24 or Ctrl+Shift plus an F-key to those actions. Left-hand controllers can send the same keys. While the palette is visible, Irotona takes priority over the same chords in CSP, so choose unused chords. Color adjustments read the current CSP color and drawing slot before writing. The summon shortcut is initially restricted to CSP or the palette itself.
 
 In **Color adjustment steps**, use the slider or number field to set the per-press change for hue, saturation/chroma, and lightness. Values are saved automatically and also apply to keys sent by tools such as AntiMicroX.
 

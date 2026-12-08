@@ -1,4 +1,5 @@
 import { bindColorPointer, createColorSender } from "./color-input.js";
+import { createCspShortcutQueue } from "./csp-shortcut-queue.js";
 import { accelFromEvent, chromaDeltaForAction, createShortcutRepeatGate, hueDeltaForAction, lightnessDeltaForAction, modes, nextPaletteMode } from "./shortcuts.js";
 import { translate, qrMessage } from "./messages.js";
 import { createWheel, WHEEL_RADIUS } from "./wheel.js";
@@ -46,6 +47,8 @@ let planeView = "focused";
 let circleModel = "hsv";
 let circleHue = 0;
 let paletteShortcuts = {};
+let cspPaletteShortcuts = false;
+let shortcutColor = null;
 let summonShortcut = "";
 let localSummonKey = null;
 let latestVisibilityRequest = 0;
@@ -75,6 +78,7 @@ const colorSender = createColorSender(
   (hex, request, metadata = {}) => {
     const args = { hex, sampleRequest: request };
     if (Number.isFinite(metadata.preservedHue)) args.preservedHue = metadata.preservedHue;
+    if (metadata.shortcut) args.cspShortcut = metadata.shortcut;
     return invoke("set_csp_color", args);
   },
   { onError: (error) => {
@@ -313,12 +317,12 @@ function schedulePassiveSync() {
     try {
       if (!passiveSyncActive || !pinned || !connected ||
           !(await getCurrentWindow().isVisible())) return;
-      if (editingColor()) return;
+      if (editingColor() || cspAdjustments.active) return;
       const revision = colorRevision;
       const update = await invoke("poll_csp_color", { sampleRequest });
       const sample = applyPassiveColorSample(
         { currentHex, referenceHex, currentSlot }, update, sampleRequest,
-        revision !== colorRevision || !pinned || !connected || editingColor(),
+        revision !== colorRevision || !pinned || !connected || editingColor() || cspAdjustments.active,
       );
       if (sample.accepted) displayCspColor(sample);
       else reportPassiveUiDiagnostic(update === null
@@ -359,8 +363,12 @@ async function showPaletteAt(payload) {
   }
   const monitor = await monitorForPoint(x, y);
   await placePalette(win, { x, y, monitor });
-  await win.show();
-  await win.setFocus();
+  if (cspPaletteShortcuts && payload.from_csp) {
+    await invoke("show_palette_unfocused");
+  } else {
+    await win.show();
+    await win.setFocus();
+  }
 }
 
 function queuePaletteVisibility(request, apply) {
@@ -460,9 +468,10 @@ function paletteSize() {
 }
 
 async function hidePalette() {
+  cspAdjustments.clear();
   flushColor();
   if (pinned) await setPinned(false);
-  await getCurrentWindow().hide();
+  await invoke("hide_palette_window");
 }
 
 function schedulePinnedPositionSave() {
@@ -532,6 +541,7 @@ async function bootstrap() {
     connected = status === "connected";
     colorRevision++;
     schedulePassiveSync();
+    if (status !== "connected") cspAdjustments.clear();
     if (status === "connected") {
       setPaletteStatus("connected");
       invoke("get_csp_color").catch(() => {});
@@ -568,6 +578,11 @@ async function bootstrap() {
     }
   });
   listen("pinned-color-sample", (evt) => applyCspSample(evt.payload, true));
+  listen("csp-palette-shortcut", ({ payload: [action, target] }) => {
+    if (!cspPaletteShortcuts || document.hidden || document.hasFocus()) return;
+    if (action === "cycle_mode") cyclePaletteMode();
+    else if (connected) cspAdjustments.push(action, target);
+  });
 
   listen("qr-scan-status", (evt) => {
     const { scanning, message } = evt.payload;
@@ -594,6 +609,7 @@ async function bootstrap() {
     if (settings) {
       applyLanguage(settings.language);
       paletteShortcuts = settings.palette_shortcuts || {};
+      cspPaletteShortcuts = settings.csp_palette_shortcuts === true;
       summonShortcut = settings.global_hotkey || "";
       colorSteps = settings.color_steps ?? {};
       cycleModes = settings.cycle_modes ?? modes;
@@ -622,6 +638,8 @@ async function bootstrap() {
     const settings = evt.payload || {};
     applyLanguage(settings.language);
     paletteShortcuts = settings.palette_shortcuts || {};
+    if (cspPaletteShortcuts && !settings.csp_palette_shortcuts) cspAdjustments.clear();
+    cspPaletteShortcuts = settings.csp_palette_shortcuts === true;
     summonShortcut = settings.global_hotkey || "";
     colorSteps = settings.color_steps ?? {};
     cycleModes = settings.cycle_modes ?? modes;
@@ -690,6 +708,14 @@ function observePointer(event) {
   if (showPointerInfo) refreshPaletteInfo();
 }
 
+function sendSelection(hex, metadata) {
+  if (shortcutColor) {
+    shortcutColor.update = { hex, metadata };
+  } else {
+    colorSender.enqueue(hex, sampleRequest, metadata);
+  }
+}
+
 function selectPoint(x, y) {
   if (currentWheelType === "circle") {
     selectCircleColor(wheel.pickAt(x, y));
@@ -701,7 +727,7 @@ function selectPoint(x, y) {
   const changed = hex !== currentHex;
   setColor(hex, { sync: false, markerAt: point });
   if (isBrushPlane()) sliderFrame ??= requestAnimationFrame(renderSlider);
-  if (changed) colorSender.enqueue(hex, sampleRequest);
+  if (changed) sendSelection(hex);
 }
 
 function selectCircleColor(hex) {
@@ -710,7 +736,7 @@ function selectCircleColor(hex) {
   if (changed || lastCircleSent?.hue !== wheel.hue || lastCircleSent?.hex !== hex ||
       lastCircleSent?.slot !== currentSlot || lastCircleSent?.request !== sampleRequest) {
     lastCircleSent = { hex, hue: wheel.hue, slot: currentSlot, request: sampleRequest };
-    colorSender.enqueue(hex, sampleRequest, { preservedHue: wheel.hue });
+    sendSelection(hex, { preservedHue: wheel.hue });
   }
 }
 
@@ -720,7 +746,7 @@ function selectAxis(axis) {
   if (axis === currentL) return;
   const previous = currentHex;
   const hex = setLightness(axis);
-  if (hex !== previous) colorSender.enqueue(hex, sampleRequest);
+  if (hex !== previous) sendSelection(hex);
 }
 
 const finishWheel = bindColorPointer(wheelCanvas, selectPoint, {
@@ -798,7 +824,10 @@ function flushColor() {
 window.addEventListener("blur", flushColor);
 window.addEventListener("blur", () => { localSummonKey = null; });
 document.addEventListener("visibilitychange", () => {
-  if (document.hidden) flushColor();
+  if (document.hidden) {
+    cspAdjustments.clear();
+    flushColor();
+  }
   colorRevision++;
   schedulePassiveSync();
 });
@@ -831,7 +860,67 @@ function nudgeHue(delta) {
   else selectPoint(...adjustPoint(delta, 0));
 }
 
+const cspAdjustments = createCspShortcutQueue({
+  canStart() {
+    if (document.hidden || document.hasFocus() || !connected || !cspPaletteShortcuts ||
+        finishWheel.isActive() || finishSlider.isActive()) return null;
+    return !editingColor();
+  },
+  async refresh(target) {
+    const revision = colorRevision;
+    const request = sampleRequest;
+    try {
+      const update = await invoke("read_csp_shortcut_color", { target, sampleRequest: request });
+      if (document.hidden || document.hasFocus() || revision !== colorRevision ||
+          request !== sampleRequest || editingColor()) return null;
+      return update?.sample_request === request ? update : null;
+    } catch (error) {
+      console.warn("read_csp_shortcut_color:", error);
+      return null;
+    }
+  },
+  apply({ actions, target }, update) {
+    const sample = applyPassiveColorSample(
+      { currentHex, referenceHex, currentSlot }, update, sampleRequest, false,
+    );
+    if (sample.accepted) displayCspColor(sample);
+    // Use the same wheel/plane controls as the focused shortcuts. Only the
+    // last result of the burst goes over the wire, bound to the sampled slot.
+    shortcutColor = {};
+    try {
+      for (const action of actions) applyColorShortcut(action);
+      if (shortcutColor.update) {
+        const { hex, metadata } = shortcutColor.update;
+        colorSender.enqueue(hex, sampleRequest, {
+          ...metadata,
+          shortcut: { target, slot: update.slot, base: [update.r, update.g, update.b] },
+        });
+      }
+    } finally {
+      shortcutColor = null;
+    }
+  },
+});
+
 const allowHueRepeat = createShortcutRepeatGate();
+function applyColorShortcut(action, event) {
+  const hueDelta = hueDeltaForAction(action, colorSteps.hue);
+  if (hueDelta !== null) {
+    if (!event || allowHueRepeat(action, event)) nudgeHue(hueDelta);
+    return true;
+  }
+  const lightnessDelta = lightnessDeltaForAction(action, colorSteps.lightness);
+  if (lightnessDelta !== null) {
+    nudgeLightness(lightnessDelta);
+    return true;
+  }
+  const chromaDelta = chromaDeltaForAction(action, colorSteps.chroma);
+  if (chromaDelta !== null) {
+    nudgeChroma(chromaDelta);
+    return true;
+  }
+  return false;
+}
 function cyclePaletteMode() {
   const mode = nextPaletteMode(currentWheelType, cycleModes);
   if (mode === currentWheelType) return;
@@ -856,21 +945,7 @@ document.addEventListener("keydown", (event) => {
   const action = Object.keys(paletteShortcuts).find((key) => paletteShortcuts[key] === accel);
   if (!action) return;
   event.preventDefault();
-  const hueDelta = hueDeltaForAction(action, colorSteps.hue);
-  if (hueDelta !== null) {
-    if (allowHueRepeat(action, event)) nudgeHue(hueDelta);
-    return;
-  }
-  const lightnessDelta = lightnessDeltaForAction(action, colorSteps.lightness);
-  if (lightnessDelta !== null) {
-    nudgeLightness(lightnessDelta);
-    return;
-  }
-  const chromaDelta = chromaDeltaForAction(action, colorSteps.chroma);
-  if (chromaDelta !== null) {
-    nudgeChroma(chromaDelta);
-    return;
-  }
+  if (applyColorShortcut(action, event)) return;
   switch (action) {
     case "restore_sampled_color":
       if (!event.repeat) restoreReferenceColor();

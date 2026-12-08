@@ -40,6 +40,8 @@ pub struct Settings {
     /// Accelerators handled by the palette window while it has focus.
     #[serde(default = "default_palette_shortcuts")]
     pub palette_shortcuts: BTreeMap<String, String>,
+    #[serde(default)]
+    pub csp_palette_shortcuts: bool,
     #[serde(default, deserialize_with = "deserialize_color_steps")]
     pub color_steps: ColorSteps,
     #[serde(default = "legacy_cycle_modes")]
@@ -219,6 +221,7 @@ impl Default for Settings {
             eyedropper_hotkey: Some(String::new()),
             show_after_alt_pick: false,
             palette_shortcuts: default_palette_shortcuts(),
+            csp_palette_shortcuts: false,
             color_steps: ColorSteps::default(),
             cycle_modes: default_cycle_modes(),
             has_seen_welcome: false,
@@ -357,6 +360,20 @@ impl Default for SettingsStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn csp_shortcut_scope_preserves_legacy_settings() {
+        let mut legacy: Settings = serde_json::from_str(
+            r#"{"restrict_to_csp":true,"palette_shortcuts":{"hue_next":"F13"}}"#,
+        )
+        .unwrap();
+        assert!(!legacy.csp_palette_shortcuts);
+        legacy.csp_palette_shortcuts = true;
+        let restored: Settings =
+            serde_json::from_str(&serde_json::to_string(&legacy).unwrap()).unwrap();
+        assert!(restored.csp_palette_shortcuts);
+        assert_eq!(restored.palette_shortcuts["hue_next"], "F13");
+    }
 
     #[test]
     fn restore_shortcut_is_opt_in_and_preserved_on_reload() {
