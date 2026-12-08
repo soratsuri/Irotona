@@ -96,6 +96,14 @@
           <p id="plane-shadow-help"></p>
         </div>
         <div class="field-row">
+          <label for="palette-display-mode">Display mode</label>
+          <select id="palette-display-mode" aria-describedby="palette-display-help">
+            <option value="fixed">At the summon point</option>
+            <option value="follow">Follow pen or mouse</option>
+          </select>
+        </div>
+        <p class="message" id="palette-display-help" hidden></p>
+        <div class="field-row">
           <label for="palette-offset">Palette position</label>
           <select id="palette-offset">
             <option value="bottom-right">Bottom-right of cursor</option>
@@ -109,7 +117,7 @@
 
       <section class="panel">
         <h2>Keyboard shortcut</h2>
-        <div class="row">
+        <div class="field-row">
           <label for="csp-palette-shortcuts">Color shortcut scope</label>
           <select id="csp-palette-shortcuts" aria-describedby="csp-palette-shortcut-help">
             <option value="false">Focused palette</option>

@@ -39,16 +39,17 @@ pub fn show_without_activation(window: &tauri::WebviewWindow) -> tauri::Result<(
 
 pub fn hide(window: &tauri::WebviewWindow) -> tauri::Result<()> {
     window.hide()?;
+    crate::palette_follow::stop(window);
     #[cfg(target_os = "windows")]
     {
         use std::sync::atomic::Ordering;
         use windows::Win32::Foundation::HWND;
-        use windows::Win32::UI::WindowsAndMessaging::{ShowWindowAsync, SW_HIDE};
+        use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
         // Tao keeps its own visibility flag. A native no-activate show may
         // leave that flag false, in which case Tao's hide is a no-op.
         if SHOWN_WITHOUT_ACTIVATION.swap(false, Ordering::AcqRel) {
             let hwnd = window.hwnd()?;
-            let _ = unsafe { ShowWindowAsync(HWND(hwnd.0), SW_HIDE) };
+            let _ = unsafe { ShowWindow(HWND(hwnd.0), SW_HIDE) };
         }
     }
     Ok(())
@@ -213,7 +214,8 @@ pub fn observe(window: &tauri::WebviewWindow) {
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
     use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
     use windows::Win32::UI::WindowsAndMessaging::{
-        WM_CANCELMODE, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_MOVING, WM_NCDESTROY,
+        MA_NOACTIVATE, PA_NOACTIVATE, WM_CANCELMODE, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE,
+        WM_MOUSEACTIVATE, WM_MOVING, WM_NCDESTROY, WM_POINTERACTIVATE,
     };
 
     // Only observe the standard Tauri/Windows move loop on this HWND.
@@ -227,6 +229,12 @@ pub fn observe(window: &tauri::WebviewWindow) {
         _: usize,
     ) -> LRESULT {
         match message {
+            WM_MOUSEACTIVATE if crate::palette_follow::is_active() => {
+                return LRESULT(MA_NOACTIVATE as isize);
+            }
+            WM_POINTERACTIVATE if crate::palette_follow::is_active() => {
+                return LRESULT(PA_NOACTIVATE as isize);
+            }
             _ if is_caption_press(message, wparam.0) => {
                 FOCUS.lock().unwrap().grace_until =
                     Some(Instant::now() + Duration::from_millis(350));

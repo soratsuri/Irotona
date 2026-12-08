@@ -33,6 +33,12 @@ Use **Palette size** in Settings to select Small, Medium, or Large for every mod
 
 Drag the header to move the palette. Click the pin to keep the palette visible when you switch windows. A pinned palette remembers its dragged position. The summon shortcut focuses the pinned palette in place and preserves its colors. While the pinned palette is visible and CSP is in front, the app also updates from CSP drawing-color and slot changes. Click the pin again to return to normal dismissal, or press **Esc** to unpin and close.
 
+### Follow the pen or mouse
+
+In **Palette settings → Display mode**, choose **Follow pen or mouse** and summon the palette as usual. Pause the pointer briefly, then move straight onto the palette to select a color. The palette holds still while you use it and resumes following when you move away. A stroke started on the canvas keeps its input when it crosses the palette. Follow mode uses the nearest monitor’s usable area and flips the palette to the opposite side when near an edge. A centered position opens beside the pointer in this mode so the canvas beneath the tip stays accessible.
+
+The default display mode is **At the summon point**. Pinning stops follow and retains the saved position. Unpin to follow again. Use the summon key again to close an unpinned palette. To use color shortcuts while drawing in follow mode, enable the Clip Studio Paint shortcut scope below. The Windows pointer behavior is an Irotona implementation inspired by the documented TourBox display modes. [TourBox Dynamic Color Picker V2](https://www.tourboxtech.com/en/news/dynamic-color-picker-v2.html)
+
 | Action | Default shortcut |
 | --- | --- |
 | Show or toggle the palette | Ctrl + Shift + F12 |

@@ -4,6 +4,7 @@ pub mod csp;
 pub mod csp_process;
 pub mod input_hook;
 mod palette_drag;
+mod palette_follow;
 pub mod qr;
 pub mod settings;
 pub mod state;
@@ -271,12 +272,16 @@ pub fn run() {
                         // before treating the focus change as an outside click.
                         thread::spawn(move || {
                             thread::sleep(Duration::from_millis(85));
-                            if !palette_drag::protects_focus()
-                                && !window.state::<AppState>().settings.get().palette_pinned
-                                && !window.is_focused().unwrap_or(true)
-                            {
-                                let _ = palette_drag::hide(&window);
-                            }
+                            let candidate = window.clone();
+                            let _ = window.run_on_main_thread(move || {
+                                if !palette_drag::protects_focus()
+                                    && !palette_follow::is_active()
+                                    && !candidate.state::<AppState>().settings.get().palette_pinned
+                                    && !candidate.is_focused().unwrap_or(true)
+                                {
+                                    let _ = palette_drag::hide(&candidate);
+                                }
+                            });
                         });
                     }
                 });
@@ -314,6 +319,9 @@ pub fn run() {
             commands::read_csp_shortcut_color,
             commands::show_palette_unfocused,
             commands::hide_palette_window,
+            commands::start_palette_follow,
+            commands::set_palette_follow_editing,
+            commands::set_palette_display_mode,
             commands::set_csp_palette_shortcuts,
             commands::set_csp_color,
             commands::connection_status,

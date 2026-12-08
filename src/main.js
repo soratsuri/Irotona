@@ -12,7 +12,7 @@ import { applyColorUpdate, applyLocalPaletteColor, applyPaletteShow, applyPassiv
 
 const { invoke } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
-const { getCurrentWindow, LogicalSize, PhysicalPosition } = window.__TAURI__.window;
+const { cursorPosition, getCurrentWindow, LogicalSize, PhysicalPosition } = window.__TAURI__.window;
 const { availableMonitors } = window.__TAURI__.window;
 
 const wheelCanvas = document.getElementById("wheel");
@@ -56,6 +56,8 @@ let paletteVisibility = Promise.resolve();
 let colorSteps = {};
 let cycleModes = modes;
 let paletteOffset = "bottom-right";
+let paletteDisplayMode = "fixed";
+let followPointer = null;
 let language = "ja";
 let currentSlot = 0; // 0 = main, 1 = sub
 let sampleRequest = 0;
@@ -354,16 +356,28 @@ function reportPassiveUiDiagnostic(message) {
 
 async function showPaletteAt(payload) {
   applyCspSample(payload);
-  const { x, y } = payload;
+  let { x, y } = payload;
   const win = getCurrentWindow();
   if (pinned) {
     if (!(await win.isVisible())) await restorePinnedPalette([x, y]);
     schedulePassiveSync();
     return;
   }
-  const monitor = await monitorForPoint(x, y);
-  await placePalette(win, { x, y, monitor });
-  if (cspPaletteShortcuts && payload.from_csp) {
+  const follow = paletteDisplayMode === "follow";
+  if (!follow || !(await win.isVisible())) {
+    if (follow) {
+      try {
+        ({ x, y } = await cursorPosition());
+      } catch (error) {
+        console.warn(error);
+      }
+    }
+    const monitor = await monitorForPoint(x, y);
+    await placePalette(win, { x, y, monitor, follow });
+  }
+  if (follow) {
+    await invoke("start_palette_follow", { show: true, fromCsp: payload.from_csp });
+  } else if (cspPaletteShortcuts && payload.from_csp) {
     await invoke("show_palette_unfocused");
   } else {
     await win.show();
@@ -384,7 +398,7 @@ function queuePaletteVisibility(request, apply) {
   }).catch(console.warn);
 }
 
-async function placePalette(win, { x, y, monitor, fixed = false }) {
+async function placePalette(win, { x, y, monitor, fixed = false, follow = false }) {
   const logicalSize = paletteSize();
   const scaleFactor = monitor?.scaleFactor || window.devicePixelRatio || 1;
   wheel.resizeMarker?.(scaleFactor);
@@ -393,27 +407,29 @@ async function placePalette(win, { x, y, monitor, fixed = false }) {
   const ph = targetSize.height;
   const bounds = monitorBounds(monitor);
 
+  const offset = follow && paletteOffset === "center" ? "bottom-right" : paletteOffset;
+  const gap = follow ? Math.round(EDGE_GAP * scaleFactor) : EDGE_GAP;
   let wx = x, wy = y;
-  if (!fixed) switch (paletteOffset) {
+  if (!fixed) switch (offset) {
     case "bottom-left":
-      wx = x - pw - EDGE_GAP; wy = y + EDGE_GAP; break;
+      wx = x - pw - gap; wy = y + gap; break;
     case "top-right":
-      wx = x + EDGE_GAP; wy = y - ph - EDGE_GAP; break;
+      wx = x + gap; wy = y - ph - gap; break;
     case "top-left":
-      wx = x - pw - EDGE_GAP; wy = y - ph - EDGE_GAP; break;
+      wx = x - pw - gap; wy = y - ph - gap; break;
     case "center":
       wx = x - Math.round(pw / 2); wy = y - Math.round(ph / 2); break;
     case "bottom-right":
     default:
-      wx = x + EDGE_GAP; wy = y + EDGE_GAP; break;
+      wx = x + gap; wy = y + gap; break;
   }
 
   // Flip to the opposite side if we'd spill off the monitor the cursor is on.
   if (!fixed) {
-    if (wx + pw > bounds.right) wx = x - pw - EDGE_GAP;
-    if (wx < bounds.left) wx = x + EDGE_GAP;
-    if (wy + ph > bounds.bottom) wy = y - ph - EDGE_GAP;
-    if (wy < bounds.top) wy = y + EDGE_GAP;
+    if (wx + pw > bounds.right) wx = x - pw - gap;
+    if (wx < bounds.left) wx = x + gap;
+    if (wy + ph > bounds.bottom) wy = y - ph - gap;
+    if (wy < bounds.top) wy = y + gap;
   }
 
   wx = clampWindowAxis(wx, pw, bounds.left, bounds.right);
@@ -448,12 +464,16 @@ async function resizeVisiblePalette() {
 
 async function setPinned(enabled) {
   await invoke("set_palette_pin", { pinned: enabled });
+  endFollowEditing();
   pinned = enabled;
   updatePinButton();
   // A focus transition during the button press can race the unpinned blur
   // handler. Keep the user's explicit pin action visible in that case.
   const win = getCurrentWindow();
   if (enabled && !(await win.isVisible())) await win.show();
+  if (!enabled && paletteDisplayMode === "follow" && await win.isVisible()) {
+    await invoke("start_palette_follow", { show: false, fromCsp: false });
+  }
   colorRevision++;
   schedulePassiveSync();
 }
@@ -469,6 +489,7 @@ function paletteSize() {
 
 async function hidePalette() {
   cspAdjustments.clear();
+  endFollowEditing();
   flushColor();
   if (pinned) await setPinned(false);
   await invoke("hide_palette_window");
@@ -619,6 +640,7 @@ async function bootstrap() {
       if (settings.palette_offset) {
         paletteOffset = settings.palette_offset;
       }
+      paletteDisplayMode = settings.palette_display_mode ?? "fixed";
       pinned = !!settings.palette_pinned;
       pinnedPosition = settings.pinned_position;
       updatePinButton();
@@ -644,6 +666,8 @@ async function bootstrap() {
     colorSteps = settings.color_steps ?? {};
     cycleModes = settings.cycle_modes ?? modes;
     if (settings.palette_offset) paletteOffset = settings.palette_offset;
+    paletteDisplayMode = settings.palette_display_mode ?? "fixed";
+    if (paletteDisplayMode !== "follow") endFollowEditing();
     applyPlaneOptions(settings);
     applyCircleModel(settings.circle_model);
     applyGamutWarningState();
@@ -821,11 +845,27 @@ function flushColor() {
   colorSender.flush();
 }
 
+function endFollowEditing(event) {
+  if (followPointer === null || (event?.pointerId != null && event.pointerId !== followPointer)) return;
+  followPointer = null;
+  invoke("set_palette_follow_editing", { editing: false }).catch(console.warn);
+}
+
+document.addEventListener("pointerdown", (event) => {
+  if (paletteDisplayMode !== "follow" || pinned || event.isPrimary === false || followPointer !== null) return;
+  followPointer = event.pointerId;
+  invoke("set_palette_follow_editing", { editing: true }).catch(console.warn);
+}, true);
+for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) {
+  document.addEventListener(type, endFollowEditing, true);
+}
+window.addEventListener("blur", endFollowEditing);
 window.addEventListener("blur", flushColor);
 window.addEventListener("blur", () => { localSummonKey = null; });
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) {
     cspAdjustments.clear();
+    endFollowEditing();
     flushColor();
   }
   colorRevision++;

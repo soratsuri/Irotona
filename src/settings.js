@@ -24,6 +24,8 @@ const planeSize = document.getElementById("plane-size-select");
 const planeBackground = document.getElementById("plane-background-select");
 const planeShadow = document.getElementById("plane-shadow");
 const paletteOffset = document.getElementById("palette-offset");
+const paletteDisplayMode = document.getElementById("palette-display-mode");
+const paletteDisplayHelp = document.getElementById("palette-display-help");
 const shortcutAction = document.getElementById("shortcut-action");
 const cspPaletteShortcuts = document.getElementById("csp-palette-shortcuts");
 const cancelCaptureBtn = document.getElementById("cancel-capture");
@@ -84,6 +86,10 @@ const I18N = {
     restrictHelp: "Limit the manual palette shortcut to CSP and the palette window.",
     colorWheel: "Color wheel",
     palettePosition: "Palette position",
+    paletteDisplayMode: "Display mode",
+    paletteDisplayFixed: "At the summon point",
+    paletteDisplayFollow: "Follow pen or mouse",
+    paletteDisplayHelp: "Pause the pointer briefly, then move onto the palette to use it. The pin keeps the palette in one place.",
     keyboardShortcut: "Keyboard shortcut",
     shortcutTitle: "Enable keyboard shortcut",
     colorSteps: "Color adjustment steps",
@@ -189,6 +195,10 @@ const I18N = {
     restrictHelp: "僅在 CSP 或調色盤視窗中啟用手動呼叫快捷鍵。",
     colorWheel: "色盤模式",
     palettePosition: "調色盤位置",
+    paletteDisplayMode: "顯示模式",
+    paletteDisplayFixed: "固定在叫出位置",
+    paletteDisplayFollow: "跟隨筆尖或滑鼠",
+    paletteDisplayHelp: "短暫停住游標，再移入調色盤即可操作。使用圖釘可固定位置。",
     keyboardShortcut: "鍵盤快捷鍵",
     shortcutTitle: "啟用鍵盤快捷鍵",
     colorSteps: "色彩調整幅度",
@@ -294,6 +304,10 @@ const I18N = {
     restrictHelp: "手動呼び出しキーはクリスタとパレットのウィンドウでだけ有効になります。",
     colorWheel: "パレットモード",
     palettePosition: "表示位置",
+    paletteDisplayMode: "表示モード",
+    paletteDisplayFixed: "呼び出し位置に表示",
+    paletteDisplayFollow: "ペン先・マウスに追従",
+    paletteDisplayHelp: "ポインターを一瞬止めてからパレットに移動すると操作できます。ピン留めすると表示位置を固定できます。",
     keyboardShortcut: "キーボードショートカット",
     shortcutTitle: "呼び出しキーを有効にする",
     colorSteps: "カラー操作の変更幅",
@@ -419,6 +433,10 @@ function applyLanguage() {
   setText("#restrict-toggle + span small", "restrictHelp");
   setText("label[for='wheel-type']", "colorWheel");
   setText("label[for='palette-offset']", "palettePosition");
+  setText("label[for='palette-display-mode']", "paletteDisplayMode");
+  paletteDisplayMode.options[0].textContent = t("paletteDisplayFixed");
+  paletteDisplayMode.options[1].textContent = t("paletteDisplayFollow");
+  paletteDisplayHelp.textContent = t("paletteDisplayHelp");
   setText("main section:nth-of-type(4) h2", "keyboardShortcut");
   setText("#shortcut-enabled + span strong", "shortcutTitle");
   setText("#shortcut-enabled + span small", "shortcutHelp");
@@ -517,6 +535,8 @@ function renderSettings(settings) {
   planeView.value = settings.plane_view === "full" ? "full" : "focused";
   planeSize.value = ["small", "large"].includes(settings.plane_size) ? settings.plane_size : "medium";
   paletteOffset.value = settings.palette_offset || "bottom-right";
+  paletteDisplayMode.value = settings.palette_display_mode === "follow" ? "follow" : "fixed";
+  paletteDisplayHelp.hidden = paletteDisplayMode.value !== "follow";
   cspPaletteShortcuts.value = String(settings.csp_palette_shortcuts === true);
   applyLanguage();
   renderShortcut();
@@ -691,6 +711,15 @@ planeShadow.addEventListener("change", () => {
 
 planeSize.addEventListener("change", () => {
   invoke("set_plane_options", { size: planeSize.value }).catch((error) => displayError(statusLabel, error));
+});
+
+paletteDisplayMode.addEventListener("change", async () => {
+  try {
+    await invoke("set_palette_display_mode", { mode: paletteDisplayMode.value });
+  } catch (error) {
+    renderSettings(activeSettings);
+    displayError(statusLabel, error);
+  }
 });
 
 paletteOffset.addEventListener("change", async () => {

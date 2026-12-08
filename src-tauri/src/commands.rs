@@ -685,6 +685,7 @@ pub fn set_palette_pin(app: AppHandle, pinned: Option<bool>) -> Result<(), Strin
         let win = app
             .get_webview_window("main")
             .ok_or("missing palette window")?;
+        crate::palette_follow::stop(&win);
         let pos = win.outer_position().map_err(|error| error.to_string())?;
         Some([pos.x, pos.y])
     } else {
@@ -862,6 +863,57 @@ pub fn show_palette_unfocused(window: tauri::WebviewWindow) -> Result<(), String
         return Err("missing palette window".into());
     }
     crate::palette_drag::show_without_activation(&window).map_err(|err| err.to_string())
+}
+
+#[tauri::command]
+pub fn set_palette_display_mode(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    mode: settings::PaletteDisplayMode,
+) {
+    state
+        .settings
+        .update(|settings| settings.palette_display_mode = mode);
+    if mode == settings::PaletteDisplayMode::Fixed {
+        if let Some(window) = app.get_webview_window("main") {
+            crate::palette_follow::stop(&window);
+        }
+    }
+    let _ = app.emit("settings-changed", state.settings.get());
+}
+
+#[tauri::command]
+pub fn start_palette_follow(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    show: bool,
+    from_csp: bool,
+) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err("missing palette window".into());
+    }
+    let settings = state.settings.get();
+    if settings.palette_pinned
+        || settings.palette_display_mode != settings::PaletteDisplayMode::Follow
+    {
+        return Ok(());
+    }
+    if show {
+        if from_csp {
+            crate::palette_drag::show_without_activation(&window)
+        } else {
+            window.show().and_then(|()| window.set_focus())
+        }
+        .map_err(|error| error.to_string())?;
+    }
+    crate::palette_follow::start(&window, settings.palette_offset, from_csp)
+}
+
+#[tauri::command]
+pub fn set_palette_follow_editing(window: tauri::WebviewWindow, editing: bool) {
+    if window.label() == "main" {
+        crate::palette_follow::set_editing(editing);
+    }
 }
 
 #[tauri::command]
