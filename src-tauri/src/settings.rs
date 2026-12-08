@@ -40,6 +40,8 @@ pub struct Settings {
     /// Accelerators handled by the palette window while it has focus.
     #[serde(default = "default_palette_shortcuts")]
     pub palette_shortcuts: BTreeMap<String, String>,
+    #[serde(default)]
+    pub csp_palette_shortcuts: bool,
     #[serde(default, deserialize_with = "deserialize_color_steps")]
     pub color_steps: ColorSteps,
     #[serde(default = "legacy_cycle_modes")]
@@ -60,9 +62,20 @@ pub struct Settings {
     #[serde(default = "default_palette_offset")]
     pub palette_offset: String,
     #[serde(default)]
+    pub palette_display_mode: PaletteDisplayMode,
+    #[serde(default)]
     pub palette_pinned: bool,
     #[serde(default)]
     pub pinned_position: Option<[i32; 2]>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PaletteDisplayMode {
+    Follow,
+    #[default]
+    #[serde(other)]
+    Fixed,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
@@ -219,11 +232,13 @@ impl Default for Settings {
             eyedropper_hotkey: Some(String::new()),
             show_after_alt_pick: false,
             palette_shortcuts: default_palette_shortcuts(),
+            csp_palette_shortcuts: false,
             color_steps: ColorSteps::default(),
             cycle_modes: default_cycle_modes(),
             has_seen_welcome: false,
             notify_on_startup: true,
             palette_offset: default_palette_offset(),
+            palette_display_mode: PaletteDisplayMode::default(),
             palette_pinned: false,
             pinned_position: None,
         }
@@ -357,6 +372,39 @@ impl Default for SettingsStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn follow_display_is_opt_in_and_keeps_pinned_positions() {
+        let mut legacy: Settings = serde_json::from_str(
+            r#"{"restrict_to_csp":true,"palette_pinned":true,"pinned_position":[-520,35]}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.palette_display_mode, PaletteDisplayMode::Fixed);
+        legacy.palette_display_mode = PaletteDisplayMode::Follow;
+        let json = serde_json::to_string(&legacy).unwrap();
+        let restored: Settings = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.palette_display_mode, PaletteDisplayMode::Follow);
+        assert!(restored.palette_pinned);
+        assert_eq!(restored.pinned_position, Some([-520, 35]));
+        let future: Settings =
+            serde_json::from_str(r#"{"restrict_to_csp":true,"palette_display_mode":"future"}"#)
+                .unwrap();
+        assert_eq!(future.palette_display_mode, PaletteDisplayMode::Fixed);
+    }
+
+    #[test]
+    fn csp_shortcut_scope_preserves_legacy_settings() {
+        let mut legacy: Settings = serde_json::from_str(
+            r#"{"restrict_to_csp":true,"palette_shortcuts":{"hue_next":"F13"}}"#,
+        )
+        .unwrap();
+        assert!(!legacy.csp_palette_shortcuts);
+        legacy.csp_palette_shortcuts = true;
+        let restored: Settings =
+            serde_json::from_str(&serde_json::to_string(&legacy).unwrap()).unwrap();
+        assert!(restored.csp_palette_shortcuts);
+        assert_eq!(restored.palette_shortcuts["hue_next"], "F13");
+    }
 
     #[test]
     fn restore_shortcut_is_opt_in_and_preserved_on_reload() {

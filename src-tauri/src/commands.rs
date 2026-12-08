@@ -310,11 +310,69 @@ pub async fn poll_csp_color(app: AppHandle, sample_request: u64) -> Option<Color
     .ok()?
 }
 
+pub(crate) fn can_use_csp_shortcut(app: &AppHandle, target: isize) -> bool {
+    #[cfg(target_os = "windows")]
+    let palette = crate::window_handle(app, "main");
+    #[cfg(not(target_os = "windows"))]
+    let palette = 0;
+    app.state::<AppState>().settings.get().csp_palette_shortcuts
+        && PALETTE_VISIBILITY.lock().unwrap().pending != Some(false)
+        && input_hook::csp_palette_target(palette) == Some(target)
+}
+
+#[tauri::command]
+pub async fn read_csp_shortcut_color(
+    app: AppHandle,
+    target: String,
+    sample_request: u64,
+) -> Option<ColorUpdate> {
+    let target = target.parse().ok()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let settle = input_hook::eyedropper_settle_remaining();
+        if !settle.is_zero() {
+            std::thread::sleep(settle);
+        }
+        let state = app.state::<AppState>();
+        let mut slot = state.csp.lock().unwrap();
+        if !is_current_color_request(sample_request, &COLOR_SAMPLE_REQUEST)
+            || !input_hook::eyedropper_settle_remaining().is_zero()
+            || !can_use_csp_shortcut(&app, target)
+        {
+            return None;
+        }
+        let conn = slot.as_mut().filter(|conn| conn.connected)?;
+        let (r, g, b) = conn.poll_color_rgb().ok()?;
+        if !is_current_color_request(sample_request, &COLOR_SAMPLE_REQUEST)
+            || !input_hook::eyedropper_settle_remaining().is_zero()
+            || !can_use_csp_shortcut(&app, target)
+        {
+            return None;
+        }
+        Some(ColorUpdate {
+            r,
+            g,
+            b,
+            slot: conn.color_index(),
+            sample_request,
+        })
+    })
+    .await
+    .ok()?
+}
+
+#[derive(serde::Deserialize)]
+pub struct CspShortcutWrite {
+    target: String,
+    slot: u8,
+    base: (u8, u8, u8),
+}
+
 #[tauri::command]
 pub async fn set_csp_color(
     hex: String,
     sample_request: u64,
     preserved_hue: Option<f64>,
+    csp_shortcut: Option<CspShortcutWrite>,
     app: AppHandle,
 ) -> Result<bool, String> {
     if hex.len() != 7
@@ -338,6 +396,23 @@ pub async fn set_csp_color(
             .as_mut()
             .filter(|c| c.connected)
             .ok_or("not_connected")?;
+        if let Some(shortcut) = csp_shortcut {
+            let Ok(target) = shortcut.target.parse() else {
+                return Ok(false);
+            };
+            // CSP can change color or drawing slot while the WebView computes
+            // the nudge. Compare with a fresh read under the write lock.
+            if !can_use_csp_shortcut(&app, target)
+                || !input_hook::eyedropper_settle_remaining().is_zero()
+                || conn.poll_color_rgb() != Ok(shortcut.base)
+                || conn.color_index() != shortcut.slot
+                || !is_current_color_request(sample_request, &COLOR_SAMPLE_REQUEST)
+                || !input_hook::eyedropper_settle_remaining().is_zero()
+                || !can_use_csp_shortcut(&app, target)
+            {
+                return Ok(false);
+            }
+        }
         let response = conn.set_color_hex_with_hue(&hex, preserved_hue);
         // A successful acknowledgement is still superseded if a newer sample
         // began while the synchronous CSP request was on the wire. The sample
@@ -410,6 +485,7 @@ pub struct ShowPalettePayload {
     pub b: Option<u8>,
     pub slot: Option<u8>,
     pub after_eyedropper: bool,
+    pub from_csp: bool,
     pub sample_request: u64,
     pub show_request: u64,
 }
@@ -481,11 +557,12 @@ fn sample_palette(app: &AppHandle, x: i32, y: i32, after_eyedropper: bool, sync_
     };
     let sample_request = COLOR_SAMPLE_REQUEST.fetch_add(1, Ordering::AcqRel) + 1;
     let app_bg = app.clone();
+    let from_csp = input_hook::is_csp_foreground();
     std::thread::spawn(move || {
         // Let CSP's own eyedropper commit before we sample. Other ways of
         // opening the palette have no eyedropper to wait for.
         if after_eyedropper {
-            std::thread::sleep(std::time::Duration::from_millis(180));
+            std::thread::sleep(input_hook::EYEDROPPER_SETTLE_TIME);
         }
         let state: State<'_, AppState> = app_bg.state();
         let (rgb, slot_idx, sample_request) = {
@@ -533,6 +610,7 @@ fn sample_palette(app: &AppHandle, x: i32, y: i32, after_eyedropper: bool, sync_
                 b: rgb.map(|c| c.2),
                 slot: slot_idx,
                 after_eyedropper,
+                from_csp,
                 sample_request,
                 show_request: request,
             },
@@ -566,6 +644,7 @@ pub fn toggle_palette(app: &AppHandle, x: i32, y: i32) {
         let visible = win.is_visible().unwrap_or(false);
         if app.state::<AppState>().settings.get().palette_pinned {
             if visible {
+                let _ = win.show();
                 let _ = win.set_focus();
             } else {
                 let _ = win.emit("focus-pinned-palette", [x, y]);
@@ -606,6 +685,7 @@ pub fn set_palette_pin(app: AppHandle, pinned: Option<bool>) -> Result<(), Strin
         let win = app
             .get_webview_window("main")
             .ok_or("missing palette window")?;
+        crate::palette_follow::stop(&win);
         let pos = win.outer_position().map_err(|error| error.to_string())?;
         Some([pos.x, pos.y])
     } else {
@@ -767,6 +847,81 @@ pub fn set_eyedropper_hotkey(
         .update(|s| s.eyedropper_hotkey = Some(hotkey));
     let _ = app.emit("settings-changed", state.settings.get());
     Ok(())
+}
+
+#[tauri::command]
+pub fn set_csp_palette_shortcuts(app: AppHandle, state: State<'_, AppState>, enabled: bool) {
+    state
+        .settings
+        .update(|settings| settings.csp_palette_shortcuts = enabled);
+    let _ = app.emit("settings-changed", state.settings.get());
+}
+
+#[tauri::command]
+pub fn show_palette_unfocused(window: tauri::WebviewWindow) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err("missing palette window".into());
+    }
+    crate::palette_drag::show_without_activation(&window).map_err(|err| err.to_string())
+}
+
+#[tauri::command]
+pub fn set_palette_display_mode(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    mode: settings::PaletteDisplayMode,
+) {
+    state
+        .settings
+        .update(|settings| settings.palette_display_mode = mode);
+    if mode == settings::PaletteDisplayMode::Fixed {
+        if let Some(window) = app.get_webview_window("main") {
+            crate::palette_follow::stop(&window);
+        }
+    }
+    let _ = app.emit("settings-changed", state.settings.get());
+}
+
+#[tauri::command]
+pub fn start_palette_follow(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    show: bool,
+    from_csp: bool,
+) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err("missing palette window".into());
+    }
+    let settings = state.settings.get();
+    if settings.palette_pinned
+        || settings.palette_display_mode != settings::PaletteDisplayMode::Follow
+    {
+        return Ok(());
+    }
+    if show {
+        if from_csp {
+            crate::palette_drag::show_without_activation(&window)
+        } else {
+            window.show().and_then(|()| window.set_focus())
+        }
+        .map_err(|error| error.to_string())?;
+    }
+    crate::palette_follow::start(&window, settings.palette_offset, from_csp)
+}
+
+#[tauri::command]
+pub fn set_palette_follow_editing(window: tauri::WebviewWindow, editing: bool) {
+    if window.label() == "main" {
+        crate::palette_follow::set_editing(editing);
+    }
+}
+
+#[tauri::command]
+pub fn hide_palette_window(window: tauri::WebviewWindow) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err("missing palette window".into());
+    }
+    crate::palette_drag::hide(&window).map_err(|err| err.to_string())
 }
 
 #[tauri::command]

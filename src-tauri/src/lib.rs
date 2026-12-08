@@ -4,6 +4,7 @@ pub mod csp;
 pub mod csp_process;
 pub mod input_hook;
 mod palette_drag;
+mod palette_follow;
 pub mod qr;
 pub mod settings;
 pub mod state;
@@ -70,6 +71,9 @@ pub fn run() {
             let palette_hwnd = window_handle(app.handle(), "main");
             #[cfg(target_os = "windows")]
             let settings_hwnd = window_handle(app.handle(), "settings");
+            #[cfg(target_os = "windows")]
+            let palette_settings_handle = app.handle().clone();
+            let palette_action_handle = app.handle().clone();
             input_hook::install_shortcut(
                 move || {
                     let state: tauri::State<'_, AppState> = shortcut_settings_handle.state();
@@ -97,6 +101,30 @@ pub fn run() {
                     let app = shortcut_action_handle.clone();
                     let _ = shortcut_action_handle.run_on_main_thread(move || {
                         commands::toggle_palette(&app, x, y);
+                    });
+                },
+                move |_vk| {
+                    #[cfg(target_os = "windows")]
+                    {
+                        let settings = palette_settings_handle.state::<AppState>().settings.get();
+                        let action = input_hook::csp_palette_action(&settings, _vk)?;
+                        let target = input_hook::csp_palette_target(palette_hwnd)?;
+                        return Some((action, target));
+                    }
+                    #[cfg(not(target_os = "windows"))]
+                    None
+                },
+                move |action, target| {
+                    let app = palette_action_handle.clone();
+                    let _ = palette_action_handle.run_on_main_thread(move || {
+                        if commands::can_use_csp_shortcut(&app, target) {
+                            if let Some(win) = app.get_webview_window("main") {
+                                let _ = win.emit(
+                                    "csp-palette-shortcut",
+                                    (input_hook::CSP_PALETTE_ACTIONS[action], target.to_string()),
+                                );
+                            }
+                        }
                     });
                 },
             );
@@ -244,12 +272,16 @@ pub fn run() {
                         // before treating the focus change as an outside click.
                         thread::spawn(move || {
                             thread::sleep(Duration::from_millis(85));
-                            if !palette_drag::protects_focus()
-                                && !window.state::<AppState>().settings.get().palette_pinned
-                                && !window.is_focused().unwrap_or(true)
-                            {
-                                let _ = window.hide();
-                            }
+                            let candidate = window.clone();
+                            let _ = window.run_on_main_thread(move || {
+                                if !palette_drag::protects_focus()
+                                    && !palette_follow::is_active()
+                                    && !candidate.state::<AppState>().settings.get().palette_pinned
+                                    && !candidate.is_focused().unwrap_or(true)
+                                {
+                                    let _ = palette_drag::hide(&candidate);
+                                }
+                            });
                         });
                     }
                 });
@@ -284,6 +316,13 @@ pub fn run() {
             commands::connect_via_qr_url,
             commands::get_csp_color,
             commands::poll_csp_color,
+            commands::read_csp_shortcut_color,
+            commands::show_palette_unfocused,
+            commands::hide_palette_window,
+            commands::start_palette_follow,
+            commands::set_palette_follow_editing,
+            commands::set_palette_display_mode,
+            commands::set_csp_palette_shortcuts,
             commands::set_csp_color,
             commands::connection_status,
             commands::disconnect_csp,
@@ -328,7 +367,7 @@ fn get_cursor_pos() -> (i32, i32) {
 }
 
 #[cfg(target_os = "windows")]
-fn window_handle(app: &tauri::AppHandle, label: &str) -> isize {
+pub(crate) fn window_handle(app: &tauri::AppHandle, label: &str) -> isize {
     app.get_webview_window(label)
         .and_then(|window| window.hwnd().ok())
         .map_or(0, |hwnd| hwnd.0 as isize)
